@@ -31,8 +31,8 @@ The value must be a full path or a path relative to $QDK_ROOT_DIR. The icons sha
 ## How to install QDK on Ubuntu
 
 ```
-# wget https://github.com/qnap-dev/QDK/releases/download/v2.5.3/qdk_2.5.3_${platform}.deb
-# sudo apt install ./qdk_2.5.3_${platform}.deb
+# wget https://github.com/qnap-dev/QDK/releases/download/v2.5.4/qdk_2.5.4_${platform}.deb
+# sudo apt install ./qdk_2.5.4_${platform}.deb
 ```
 
 ## QDK Quick Start Guide
@@ -40,6 +40,15 @@ The value must be a full path or a path relative to $QDK_ROOT_DIR. The icons sha
 https://cheng-yuan-hong.gitbook.io/qdk-quick-start-guide/
 
 ## Changelog
+
+2.5.4
+
+    - Add QPKG_DISTRIBUTION_TYPE option to qpkg.cfg
+    - Restrict code signing logs to their owner and fail the build if a log cannot be secured
+    - Keep the code signing token out of the process command line
+    - Use python3 for the code signing scripts when available, falling back to python2
+    - Retry the code signing CMS upload on failure
+    - Clarify qpkg.cfg template comments and update the QDK Developer Guide
 
 2.5.3
 

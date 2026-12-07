@@ -4,7 +4,7 @@ A comprehensive, up-to-date reference for **QDK (QPKG Development Kit)** — the
 and install QPKG packages for QNAP NAS devices (QTS / QuTS hero).
 
 This guide consolidates and supersedes the older *QDK 2.0 Reference Manual* and the *QDK Cookbook*,
-updated against the current source in this repository (QDK v2.5.3). It is written for developers who are
+updated against the current source in this repository (QDK v2.5.4). It is written for developers who are
 packaging an application as a QPKG and need one place that documents every configuration key,
 variable, function, and CLI option QDK exposes.
 
@@ -63,8 +63,8 @@ making it available on the shell.
 ### On Ubuntu / Debian (cross-build host)
 
 ```
-# wget https://github.com/qnap-dev/QDK/releases/download/v2.5.3/qdk_2.5.3_${platform}.deb
-# sudo apt install ./qdk_2.5.3_${platform}.deb
+# wget https://github.com/qnap-dev/QDK/releases/download/v2.5.4/qdk_2.5.4_${platform}.deb
+# sudo apt install ./qdk_2.5.4_${platform}.deb
 ```
 
 > **Note:** From QTS 4.2.0 onward, Optware is no longer supported by QTS itself; `QPKG_REQUIRE`/

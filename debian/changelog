@@ -1,3 +1,19 @@
+qdk (2.5.4) UNRELEASED; urgency=medium
+
+  * Add QPKG_DISTRIBUTION_TYPE option to qpkg.cfg and register it as
+    Distribution_Type during QPKG installation.
+  * Restrict code signing logs (code_signing.log, qnap_hsm.log) to their
+    owner (mode 600), and make a log that cannot be secured a fatal error.
+  * Keep the code signing token out of the process command line by passing
+    it to curl through stdin.
+  * Use python3 for the code signing scripts when available, falling back to
+    python2.
+  * Retry the code signing CMS upload on failure.
+  * Clarify the option comments in the qpkg.cfg template and update the QDK
+    Developer Guide.
+
+ -- QNAP QDK <qdk@qnap.com>  Mon, 07 Dec 2026 16:57:09 +0800
+
 qdk (2.5.3) UNRELEASED; urgency=medium
 
   * Use the specified GPG keyring when generating QPKG signatures.
