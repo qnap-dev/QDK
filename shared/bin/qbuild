@@ -177,18 +177,112 @@ network_order_32bit(){
 	echo "$word"
 }
 
+# Parse the layout of a QPKG from its header (the extract script that
+# add_qpkg_header writes) without running any of it.
+#
+# A QPKG being inspected is untrusted data: nothing read from it may ever be
+# passed to eval, sourced or otherwise run. Only the exact lines that
+# add_qpkg_header generates are accepted, and only the numbers in them are
+# used:
+#   script_len=N
+#   offset=$(/usr/bin/expr $script_len + N)     size of the control archive
+#   offset=$(/usr/bin/expr $offset + N)         size of the data archive
+#   offset=$(/usr/bin/expr $offset + N)         size of the extra archive (optional)
+#   /bin/dd ... of=$_EXTRACT_DIR/data.tar.XX ... name of the data archive
+# Any other line that starts with script_len or offset, or any other data
+# archive name, means the header was not made by qbuild and it is rejected.
+#
+# On success the following are set and 0 is returned:
+#   QPKG_HDR_SCRIPT_LEN   size of the header
+#   QPKG_HDR_CTRL_LEN     size of the control archive
+#   QPKG_HDR_DATA_LEN     size of the data archive
+#   QPKG_HDR_EXTRA_LEN    size of the extra archive (empty if there is none)
+#   QPKG_HDR_DATA_FILE    name of the data archive
+#   QPKG_HDR_CONTENT_SIZE size of all of the above, where the QDK area starts
+# Otherwise 1 is returned.
+parse_qpkg_header(){
+	local qpkg="$1"
+	QPKG_HDR_SCRIPT_LEN=
+	QPKG_HDR_CTRL_LEN=
+	QPKG_HDR_DATA_LEN=
+	QPKG_HDR_EXTRA_LEN=
+	QPKG_HDR_DATA_FILE=
+	QPKG_HDR_CONTENT_SIZE=
+	[ -f "$qpkg" ] || return 1
+
+	# At most 12 digits: far more than any QPKG needs, and small enough that
+	# adding them up can never overflow.
+	local re_script_len='^script_len=([0-9]{1,12})$'
+	local re_first_offset='^offset=\$\(/usr/bin/expr \$script_len \+ ([0-9]{1,12})\)$'
+	local re_next_offset='^offset=\$\(/usr/bin/expr \$offset \+ ([0-9]{1,12})\)$'
+	local re_data_file=' of=\$_EXTRACT_DIR/(data\.tar\.(gz|bz2|7z|xz))( |$)'
+
+	local header=
+	header="$(/bin/sed -n '1,/^exit 1/{
+/^script_len/p
+/^offset/p
+/^\/bin\/dd .* of=/p
+/^exit 1/q
+}' "$qpkg")" || return 1
+
+	local line=
+	local script_len=
+	local data_file=
+	local lens=()
+	while IFS= read -r line; do
+		case "$line" in
+			script_len*)
+				[[ $line =~ $re_script_len ]] || return 1
+				[ -z "$script_len" ] || return 1
+				script_len=$((10#${BASH_REMATCH[1]}))
+				;;
+			offset*)
+				if [[ $line =~ $re_first_offset ]]; then
+					[ -n "$script_len" ] && [ ${#lens[@]} -eq 0 ] || return 1
+				elif [[ $line =~ $re_next_offset ]]; then
+					[ ${#lens[@]} -gt 0 ] || return 1
+				else
+					return 1
+				fi
+				lens+=($((10#${BASH_REMATCH[1]})))
+				;;
+			/bin/dd*)
+				[[ $line =~ $re_data_file ]] || return 1
+				[ -z "$data_file" ] || return 1
+				data_file="${BASH_REMATCH[1]}"
+				;;
+		esac
+	done <<< "$header"
+
+	[ -n "$script_len" ] && [ -n "$data_file" ] || return 1
+	[ ${#lens[@]} -eq 2 ] || [ ${#lens[@]} -eq 3 ] || return 1
+	local len=
+	local content_size=$script_len
+	for len in "${lens[@]}"; do
+		[ $len -gt 0 ] || return 1
+		content_size=$((content_size + len))
+	done
+	[ $script_len -gt 0 ] || return 1
+	local file_size="$(/bin/ls -l "$qpkg" | $CMD_AWK '{ print $5 }')"
+	[[ $file_size =~ ^[0-9]+$ ]] && [ $content_size -le $file_size ] || return 1
+
+	QPKG_HDR_SCRIPT_LEN=$script_len
+	QPKG_HDR_CTRL_LEN=${lens[0]}
+	QPKG_HDR_DATA_LEN=${lens[1]}
+	QPKG_HDR_EXTRA_LEN=${lens[2]}
+	QPKG_HDR_DATA_FILE=$data_file
+	QPKG_HDR_CONTENT_SIZE=$content_size
+}
+
 # Retrieve size of content (that is the size of the header, control data, data
 # archive, and any optional extra data archives.)
+# Returns 1 if the QPKG header was not made by qbuild (see parse_qpkg_header).
 get_content_size(){
 	[ -n "$1" ] || err_msg "internal error: get_content_size called with no argument"
 	local qpkg="$1"
-	[ -f $qpkg ] || err_msg "$qpkg: no such file"
-	local offset_command="$(/bin/sed -n "1,/^exit 1/{
-s/^script_len.*/&;/p
-s/^offset.*/&;/p
-/^exit 1/q
-}" $qpkg) echo \$offset"
-	echo "$(eval $offset_command)"
+	[ -f "$qpkg" ] || err_msg "$qpkg: no such file"
+	parse_qpkg_header "$qpkg" || return 1
+	echo "$QPKG_HDR_CONTENT_SIZE"
 }
 
 # Code signing server info
@@ -216,9 +310,10 @@ readonly TAIL_DATA_LEN=100
 get_qdk_area_pos(){
 	[ -n "$1" ] || err_msg "internal error: get_qdk_area_pos called with no argument"
 	local qpkg="$1"
-	[ -f $qpkg ] || err_msg "$qpkg: no such file"
-	local qdk_area="$(get_content_size $qpkg)"
-	local qdk_string="$(/bin/dd if=$qpkg bs=$qdk_area skip=1 2>/dev/null | /bin/dd bs=$QDK_AREA_TAG_LEN count=1 2>/dev/null)"
+	[ -f "$qpkg" ] || err_msg "$qpkg: no such file"
+	local qdk_area=
+	qdk_area="$(get_content_size "$qpkg")" || return 1
+	local qdk_string="$(/bin/dd if="$qpkg" bs=$qdk_area skip=1 2>/dev/null | /bin/dd bs=$QDK_AREA_TAG_LEN count=1 2>/dev/null)"
 	if [ "$qdk_string" = "QDK" ]; then
 		echo "$qdk_area"
 		return 0
@@ -1492,62 +1587,104 @@ create_env(){
 }
 
 # Extract files from specified QPKG.
+# The QPKG is untrusted: its layout comes from parse_qpkg_header, and the
+# commands below are built from that layout only, never from text in the file.
 extract_qpkg(){
 	[ -n "$1" ] || err_msg "internal error: extract_qpkg called with no argument"
 	local qpkg="$1"
 	local dir="${2:-.}"
-	[ -f $qpkg ] || err_msg "$qpkg: no such file"
-	[ -d $dir ] || /bin/mkdir -p $dir
+	[ -f "$qpkg" ] || err_msg "$qpkg: no such file"
+	parse_qpkg_header "$qpkg" || err_msg "$qpkg: this does not look like a QPKG"
+	[ -d "$dir" ] || /bin/mkdir -p "$dir"
 
-	local dd_quiet=
-	local tar_quiet=
-	is_quiet && tar_quiet=">/dev/null"
-	is_verbose || dd_quiet="2>/dev/null"
-	local extract_command="$(/bin/sed -n "1,/^exit 1/{
-s!if=\"\${0}\" \(.* -C\) .*!$dd_quiet if=$qpkg \1 $dir $tar_quiet;!p
-s!if=\"\${0}\" \(.* of.*\) ||.*!$dd_quiet if=$qpkg \1 $dd_quiet;!p
-s!if=\${0} \(.* -C\) .*!$dd_quiet if=$qpkg \1 $dir $tar_quiet;!p
-s!if=\${0} \(.* of.*\) ||.*!$dd_quiet if=$qpkg \1 $dd_quiet;!p
-s/^script_len.*/&;/p
-s/^offset.*/&;/p
-/^exit 1/q
-}" $qpkg)"
-	[ -n "$extract_command" ] || err_msg "$qpkg: this does not look like a QPKG"
-	extract_command="_EXTRACT_DIR=$dir; $extract_command"
-	debug_msg "$extract_command"
-	eval $extract_command
+	# Where dd messages and the tar file lists go: the file descriptor to copy,
+	# 3 being /dev/null (see the end of the function). Copying the descriptor,
+	# rather than opening /dev/stdout or /dev/stderr, keeps a log file that
+	# stdout or stderr is redirected to from being truncated.
+	local dd_err=2
+	local tar_out=1
+	is_verbose || dd_err=3
+	is_quiet && tar_out=3
+
+	{
+	# Control archive (a tar holding control.tar.gz) right after the header.
+	local offset=$QPKG_HDR_SCRIPT_LEN
+	debug_msg "Extracting control archive at offset $offset to $dir"
+	/bin/dd if="$qpkg" bs=$offset skip=1 2>&$dd_err | /bin/tar -xO | /bin/tar -xzv -C "$dir" >&$tar_out
+
+	# Data archive, copied as is.
+	offset=$((offset + QPKG_HDR_CTRL_LEN))
+	debug_msg "Extracting $QPKG_HDR_DATA_FILE at offset $offset to $dir"
+	/bin/dd if="$qpkg" bs=$offset skip=1 2>&$dd_err | /bin/cat | \
+		/bin/dd bs=1024 count=$(((QPKG_HDR_DATA_LEN + 1023) / 1024)) of="${dir}/${QPKG_HDR_DATA_FILE}" 2>&$dd_err
+
+	# Optional extra archive.
+	if [ -n "$QPKG_HDR_EXTRA_LEN" ]; then
+		offset=$((offset + QPKG_HDR_DATA_LEN))
+		debug_msg "Extracting extra archive at offset $offset to $dir"
+		/bin/dd if="$qpkg" bs=$offset skip=1 2>&$dd_err | /bin/tar -xv -C "$dir" >&$tar_out
+	fi
+	} 3>/dev/null
+}
+
+# Print a file from the control archive of a QPKG to stdout.
+# $1: QPKG already checked by parse_qpkg_header, $2: name of the file
+read_qpkg_control_file(){
+	local qpkg="$1"
+	local file="$2"
+	local dd_err=3
+	is_debug && dd_err=2
+	{
+	/bin/dd if="$qpkg" bs=$QPKG_HDR_SCRIPT_LEN skip=1 2>&$dd_err | \
+		/bin/tar -xO | /bin/tar -xzO --no-anchor "$file"
+	} 3>/dev/null
+}
+
+# Print the value of a field in QPKG configuration text, without evaluating
+# the text: anything in the value, such as $(...), `...` or ;, is printed as
+# is. Handles the forms used in qpkg.cfg: FIELD="value", FIELD='value' and
+# FIELD=value, each optionally followed by a comment. As when the file is
+# sourced, the last definition of the field wins.
+# Returns 1 if the field is not defined at all.
+# $1: field name, $2: configuration text
+get_qpkg_cfg_field(){
+	local field="$1"
+	local line=
+	local value=
+	local found=
+	while IFS= read -r line; do
+		case "$line" in
+			"${field}="*)
+				value="${line#"${field}="}"
+				found=1
+				;;
+		esac
+	done <<< "$2"
+	[ -n "$found" ] || return 1
+
+	local re_double='^"([^"]*)"'
+	local re_single="^'([^']*)'"
+	local re_bare='^([^[:space:]#;]*)'
+	if [[ $value =~ $re_double ]] || [[ $value =~ $re_single ]] || [[ $value =~ $re_bare ]]; then
+		printf '%s' "${BASH_REMATCH[1]}"
+	fi
 }
 
 # Query information from specified QPKG.
+# The QPKG is untrusted: its layout comes from parse_qpkg_header and its
+# configuration is only parsed as text (get_qpkg_cfg_field), never evaluated.
 query_qpkg(){
 	[ -n "$1" ] || err_msg "internal error: query_qpkg called with no argument"
 	local option="$1"
 	local qpkg="$2"
-	[ -f $qpkg ] || err_msg "$qpkg: no such file"
+	[ -f "$qpkg" ] || err_msg "$qpkg: no such file"
+	parse_qpkg_header "$qpkg" || err_msg "$qpkg: this does not look like a QPKG"
 
-	local dd_quiet=
-	is_debug || dd_quiet="2>/dev/null"
 	local output=
 	if [ "$option" = "funcs" ]; then
-		dd_command=$(/bin/sed -n "1,/^exit 1/{
-s!if=\"\${0}\" \(.*\)\(xz\?\)v -C .*!$dd_quiet if=$qpkg \1\2 -O --no-anchor package_routines!p
-s!if=\${0} \(.*\)\(xz\?\)v -C .*!$dd_quiet if=$qpkg \1\2 -O --no-anchor package_routines!p
-s/^script_len.*/&;/p
-/^exit 1/q
-}" $qpkg)
-		[ -n "$dd_command" ] || err_msg "$qpkg: this does not look like a QPKG"
-		debug_msg "$dd_command"
-		output="$(eval $dd_command)"
+		output="$(read_qpkg_control_file "$qpkg" package_routines)"
 	else
-		dd_command=$(/bin/sed -n "1,/^exit 1/{
-s!if=\"\${0}\" \(.*\)\(xz\?\)v -C .*!$dd_quiet if=$qpkg \1\2 -O --no-anchor qpkg.cfg!p
-s!if=\${0} \(.*\)\(xz\?\)v -C .*!$dd_quiet if=$qpkg \1\2 -O --no-anchor qpkg.cfg!p
-s/^script_len.*/&;/p
-/^exit 1/q
-}" $qpkg)
-		[ -n "$dd_command" ] || err_msg "$qpkg: this does not look like a QPKG"
-		debug_msg "$dd_command"
-		output="$(eval $dd_command | /bin/sed -n -e '/^QPKG_/p' -e '/^QDK_/p')"
+		output="$(read_qpkg_control_file "$qpkg" qpkg.cfg | /bin/sed -n -e '/^QPKG_/p' -e '/^QDK_/p')"
 	fi
 
 	case $option in
@@ -1555,12 +1692,12 @@ s/^script_len.*/&;/p
 			echo "$output"
 			;;
 		info)
-			eval "$output"
-			echo "Name     : $QPKG_NAME"
-			echo "Version  : $QPKG_VER"
-			echo "Packager : $QPKG_AUTHOR"
-			echo "License  : ${QPKG_LICENSE:-Unknown}"
-			echo "Summary  : $QPKG_SUMMARY"
+			local license="$(get_qpkg_cfg_field QPKG_LICENSE "$output")"
+			echo "Name     : $(get_qpkg_cfg_field QPKG_NAME "$output")"
+			echo "Version  : $(get_qpkg_cfg_field QPKG_VER "$output")"
+			echo "Packager : $(get_qpkg_cfg_field QPKG_AUTHOR "$output")"
+			echo "License  : ${license:-Unknown}"
+			echo "Summary  : $(get_qpkg_cfg_field QPKG_SUMMARY "$output")"
 			;;
 		config)
 			local qpkg_config=$(echo "$output" | /bin/sed -n '/^QPKG_CONFIG/s/QPKG_CONFIG="\(.*\)"/\1/p')
@@ -1572,12 +1709,12 @@ s/^script_len.*/&;/p
 			echo "$output"
 			;;
 		require)
-			eval "$output"
-			[ -z "$QPKG_REQUIRE" ] || echo "$QPKG_REQUIRE" | /bin/sed 's/ *, */\n/g'
+			local require="$(get_qpkg_cfg_field QPKG_REQUIRE "$output")"
+			[ -z "$require" ] || printf '%s\n' "$require" | /bin/sed 's/ *, */\n/g'
 			;;
 		conflict)
-			eval "$output"
-			[ -z "$QPKG_CONFLICT" ] || echo "$QPKG_CONFLICT" | /bin/sed 's/ *, */\n/g'
+			local conflict="$(get_qpkg_cfg_field QPKG_CONFLICT "$output")"
+			[ -z "$conflict" ] || printf '%s\n' "$conflict" | /bin/sed 's/ *, */\n/g'
 			;;
 		*)
 			;;
@@ -1588,22 +1725,22 @@ s/^script_len.*/&;/p
 verify_qpkg(){
 	[ -n "$1" ] || err_msg "internal error: verify_qpkg called with no argument"
 	local qpkg="$1"
-	[ -f $qpkg ] || err_msg "$qpkg: no such file"
+	[ -f "$qpkg" ] || err_msg "$qpkg: no such file"
 
 	local data_size=
 	local sign_pos=
 	local sign_len=
-	data_size=$(get_qdk_area_pos $qpkg) || exit 0
-	sign_pos=$(get_signature_pos $qpkg) || exit 0
-	sign_len=$(get_signature_len $qpkg) || exit 0
+	data_size=$(get_qdk_area_pos "$qpkg") || exit 0
+	sign_pos=$(get_signature_pos "$qpkg") || exit 0
+	sign_len=$(get_signature_len "$qpkg") || exit 0
 
-	local gpg_options="--verify --no-default-keyring --keyring $QDK_GPG_PUBKEYRING"
-	is_verbose || gpg_options="$gpg_options 2>/dev/null"
-	local gpg_cmd="$QDK_GPG_APP $gpg_options \
-		<(/bin/dd if=$qpkg bs=1 skip=$sign_pos count=$sign_len 2>/dev/null) \
-		<(/bin/dd if=$qpkg bs=$data_size count=1 2>/dev/null)"
-	debug_msg "$gpg_cmd"
-	if eval $gpg_cmd; then
+	# No eval: the QPKG file name is untrusted too.
+	local gpg_err=2
+	is_verbose || gpg_err=3
+	debug_msg "$QDK_GPG_APP --verify --no-default-keyring --keyring $QDK_GPG_PUBKEYRING <(signature at $sign_pos, $sign_len bytes) <(first $data_size bytes of $qpkg)"
+	if $QDK_GPG_APP --verify --no-default-keyring --keyring "$QDK_GPG_PUBKEYRING" \
+		<(/bin/dd if="$qpkg" bs=1 skip=$sign_pos count=$sign_len 2>/dev/null) \
+		<(/bin/dd if="$qpkg" bs=$data_size count=1 2>/dev/null) 3>/dev/null 2>&$gpg_err; then
 		msg "Verification OK"
 	else
 		err_msg "Verification Failure"
@@ -1614,35 +1751,34 @@ verify_qpkg(){
 add_sign_qpkg(){
 	[ -n "$1" ] || err_msg "internal error: add_sign_qpkg called with no argument"
 	local qpkg="$1"
-	[ -f $qpkg ] || err_msg "$qpkg: no such file"
+	[ -f "$qpkg" ] || err_msg "$qpkg: no such file"
 
 	case "$QDK_SIGNATURE" in
 		gpg)
 			verbose_msg "Find and remove any existing signature..."
 
 			local data_size=
-			if data_size=$(get_content_size $qpkg); then
+			if data_size=$(get_content_size "$qpkg"); then
 				local sign_pos=
-				if sign_pos=$(get_signature_pos $qpkg); then
-					local sign_len=$(get_signature_len $qpkg)
+				if sign_pos=$(get_signature_pos "$qpkg"); then
+					local sign_len=$(get_signature_len "$qpkg")
 					debug_msg "Signature located at position $sign_pos with size $sign_len"
 					verbose_msg "Existing signature removed"
 				fi
 			fi
 			[ -n "$data_size" ] || err_msg "$qpkg: not QDK 2.0 or later"
 
-			dd_cmd="/bin/dd if=$qpkg bs=$data_size count=1 2>/dev/null > ${qpkg}.$$"
-			debug_msg "$dd_cmd"
-			eval "$dd_cmd"
+			# No eval: the QPKG file name is untrusted too.
+			debug_msg "/bin/dd if=$qpkg bs=$data_size count=1 2>/dev/null > ${qpkg}.$$"
+			/bin/dd if="$qpkg" bs=$data_size count=1 2>/dev/null > "${qpkg}.$$"
 
 			verbose_msg "Generate and add new signature..."
-			local gpg_options="--no-default-keyring --keyring $QDK_GPG_PUBKEYRING --detach-sign -o-"
-			[ -n "$QDK_GPG_NAME" ] && gpg_options="$gpg_options -u $QDK_GPG_NAME"
-			is_quiet && gpg_options="$gpg_options --no-tty"
-			gpg_cmd="$QDK_GPG_APP $gpg_options ${qpkg}.$$ >> ${qpkg}.sig"
-			debug_msg "$gpg_cmd"
-			if ! eval $gpg_cmd || [ ! -s ${qpkg}.sig ]; then
-				/bin/rm -f ${qpkg}.$$ ${qpkg}.sig
+			local gpg_options=(--no-default-keyring --keyring "$QDK_GPG_PUBKEYRING" --detach-sign -o-)
+			[ -n "$QDK_GPG_NAME" ] && gpg_options+=(-u "$QDK_GPG_NAME")
+			is_quiet && gpg_options+=(--no-tty)
+			debug_msg "$QDK_GPG_APP ${gpg_options[*]} ${qpkg}.$$ >> ${qpkg}.sig"
+			if ! $QDK_GPG_APP "${gpg_options[@]}" "${qpkg}.$$" >> "${qpkg}.sig" || [ ! -s "${qpkg}.sig" ]; then
+				/bin/rm -f "${qpkg}.$$" "${qpkg}.sig"
 				err_msg "${qpkg##*/}: no signature added"
 			fi
 
@@ -1666,20 +1802,20 @@ add_sign_qpkg(){
 import_key(){
 	[ -n "$1" ] || err_msg "internal error: import_key called with no argument"
 	local key="$1"
-	[ -f $key ] || err_msg "$key: no such file"
-	gpg_cmd="$QDK_GPG_APP --no-default-keyring --keyring $QDK_GPG_PUBKEYRING --import $key"
-	is_quiet && gpg_cmd="$gpg_cmd 2>/dev/null"
-	debug_msg "$gpg_cmd"
-	eval $gpg_cmd
+	[ -f "$key" ] || err_msg "$key: no such file"
+	# No eval: the key file name may come from someone else.
+	local gpg_err=2
+	is_quiet && gpg_err=3
+	debug_msg "$QDK_GPG_APP --no-default-keyring --keyring $QDK_GPG_PUBKEYRING --import $key"
+	$QDK_GPG_APP --no-default-keyring --keyring "$QDK_GPG_PUBKEYRING" --import "$key" 3>/dev/null 2>&$gpg_err
 }
 
 # Remove public key
 remove_key(){
 	[ -n "$1" ] || err_msg "internal error: remove_key called with no argument"
 	local key="$1"
-	gpg_cmd="$QDK_GPG_APP --no-default-keyring --keyring $QDK_GPG_PUBKEYRING --delete-keys $key 2>/dev/null"
-	debug_msg "$gpg_cmd"
-	eval $gpg_cmd
+	debug_msg "$QDK_GPG_APP --no-default-keyring --keyring $QDK_GPG_PUBKEYRING --delete-keys $key 2>/dev/null"
+	$QDK_GPG_APP --no-default-keyring --keyring "$QDK_GPG_PUBKEYRING" --delete-keys "$key" 2>/dev/null
 }
 
 # List keys in public keyring
@@ -2035,16 +2171,31 @@ verify_code_signing_offline(){
 verify_code_signing(){
 	[ -n "$1" ] || err_msg "internal error: verify_code_signing called with no argument"
 	local qpkg="$1"
-	[ -f $qpkg ] || err_msg "$qpkg: no such file"
+	[ -f "$qpkg" ] || err_msg "$qpkg: no such file"
 	local code_signing_cfg="${2:-"`pwd`/qpkg.cfg"}"
-	[ -f $code_signing_cfg ] || err_msg "$code_signing_cfg: no such file"
+	[ -f "$code_signing_cfg" ] || err_msg "$code_signing_cfg: no such file"
 
-	. "$code_signing_cfg" || err_msg "$code_signing_cfg: corrupt configuration file"
+	# Read only the fields verification needs, as text: the configuration is
+	# never sourced. By default it is the qpkg.cfg in the current directory,
+	# which may well be the one that "qbuild --extract" just took out of the
+	# untrusted QPKG being verified. A field the file does not define keeps
+	# the value it already has (from the environment, for example), as it
+	# would if the file were sourced.
+	local cfg_text=
+	cfg_text="$(/bin/sed -n -e '/^QNAP_CODE_SIGNING/p' -e '/^QPKG_NAME=/p' "$code_signing_cfg")" || \
+		err_msg "$code_signing_cfg: corrupt configuration file"
+	local field=
+	local value=
+	for field in QNAP_CODE_SIGNING QNAP_CODE_SIGNING_SERVER_IP QNAP_CODE_SIGNING_SERVER_PORT QPKG_NAME; do
+		if value="$(get_qpkg_cfg_field $field "$cfg_text")"; then
+			printf -v "$field" '%s' "$value"
+		fi
+	done
 
 	local data_size=
 	local code_signing_pos=
 	local code_signing_len=
-	data_size=$(get_qdk_area_pos $qpkg) || \
+	data_size=$(get_qdk_area_pos "$qpkg") || \
 		err_msg "Code signing verification failed: cannot find digital signature"
 	code_signing_pos=$(get_code_signing_pos $qpkg) || \
 		err_msg "Code signing verification failed: cannot find digital signature"
@@ -2479,10 +2630,10 @@ main(){
 	elif [ -n "$qbuild_add_code_signing_file" ]; then
 		add_code_signing "$qbuild_add_code_signing_file"
 	elif [ -n "$qbuild_verify_code_signing_file" ] && [ -n "$qbuild_code_signing_cfg_file" ]; then
-		verify_code_signing ${qbuild_verify_code_signing_file} ${qbuild_code_signing_cfg_file}
+		verify_code_signing "${qbuild_verify_code_signing_file}" "${qbuild_code_signing_cfg_file}"
 		exit $?
 	elif [ -n "$qbuild_verify_code_signing_file" ]; then
-		verify_code_signing ${qbuild_verify_code_signing_file}
+		verify_code_signing "${qbuild_verify_code_signing_file}"
 		exit $?
 	else
 		build_qpkg
